@@ -1,0 +1,436 @@
+name: Build Ultron APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create the Android project
+        run: |
+          mkdir -p app/src/main/java/com/example/ultron
+          cat > settings.gradle.kts <<'ULTRON_EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "Ultron"
+          include(":app")
+          ULTRON_EOF
+          cat > build.gradle.kts <<'ULTRON_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          ULTRON_EOF
+          cat > app/build.gradle.kts <<'ULTRON_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.ultron"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.ultron"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          ULTRON_EOF
+          cat > gradle.properties <<'ULTRON_EOF'
+          org.gradle.jvmargs=-Xmx2g
+          ULTRON_EOF
+          cat > app/src/main/AndroidManifest.xml <<'ULTRON_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.speech.RecognitionService" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:label="Ultron"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".UltronService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+              </application>
+          </manifest>
+          ULTRON_EOF
+          cat > app/src/main/java/com/example/ultron/UltronService.kt <<'ULTRON_EOF'
+          package com.example.ultron
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.text.DateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class UltronService : Service() {
+
+              companion object {
+                  @Volatile var running = false
+                  var onUpdate: ((state: String, text: String) -> Unit)? = null
+                  // Speech recognition often mishears the wake word, so accept a few variants.
+                  private val WAKE = listOf("ultron", "altron", "oltron", "ultran")
+              }
+
+              private val main = Handler(Looper.getMainLooper())
+              private var recognizer: SpeechRecognizer? = null
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
+              private var awaitingQuestion = false
+              private var awaitUntil = 0L
+              private var busy = false // true while thinking or speaking
+              private val history = mutableListOf<Pair<String, String>>()
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val channel = "ultron"
+                  getSystemService(NotificationManager::class.java)
+                      .createNotificationChannel(NotificationChannel(channel, "Ultron", NotificationManager.IMPORTANCE_LOW))
+                  val note = Notification.Builder(this, channel)
+                      .setContentTitle("Ultron is listening")
+                      .setContentText("Say \"Ultron\", then ask your question")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentIntent(
+                          PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                      )
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(1, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  } else {
+                      startForeground(1, note)
+                  }
+                  running = true
+
+                  tts = TextToSpeech(this) { status ->
+                      if (status == TextToSpeech.SUCCESS) {
+                          tts?.setLanguage(Locale.getDefault())
+                          tts?.setPitch(0.6f) // deeper voice
+                          tts?.setSpeechRate(0.95f)
+                          tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                              override fun onStart(id: String?) {}
+                              override fun onDone(id: String?) { main.post { busy = false; listen() } }
+                              @Deprecated("Deprecated in Java")
+                              override fun onError(id: String?) { main.post { busy = false; listen() } }
+                          })
+                          ttsReady = true
+                      }
+                  }
+                  listen()
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  main.removeCallbacksAndMessages(null)
+                  recognizer?.destroy()
+                  tts?.shutdown()
+                  super.onDestroy()
+              }
+
+              private fun update(state: String, text: String = "") {
+                  main.post { onUpdate?.invoke(state, text) }
+              }
+
+              private val listener = object : RecognitionListener {
+                  override fun onResults(r: Bundle?) {
+                      val t = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                      handle(t)
+                  }
+                  override fun onError(e: Int) {
+                      if (e == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) { stopSelf(); return }
+                      val delay = if (e == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1500L else 250L
+                      main.postDelayed({ listen() }, delay)
+                  }
+                  override fun onReadyForSpeech(p: Bundle?) {}
+                  override fun onBeginningOfSpeech() {}
+                  override fun onRmsChanged(v: Float) {}
+                  override fun onBufferReceived(b: ByteArray?) {}
+                  override fun onEndOfSpeech() {}
+                  override fun onPartialResults(p: Bundle?) {}
+                  override fun onEvent(t: Int, p: Bundle?) {}
+              }
+
+              private fun listen() {
+                  if (!running || busy) return
+                  if (awaitingQuestion && SystemClock.elapsedRealtime() > awaitUntil) awaitingQuestion = false
+                  recognizer?.destroy()
+                  recognizer = SpeechRecognizer.createSpeechRecognizer(this).also { it.setRecognitionListener(listener) }
+                  val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                  }
+                  recognizer?.startListening(intent)
+                  update(if (awaitingQuestion) "listening" else "idle")
+              }
+
+              private fun handle(raw: String) {
+                  val text = raw.trim()
+                  if (text.isEmpty()) { listen(); return }
+                  if (awaitingQuestion && SystemClock.elapsedRealtime() > awaitUntil) awaitingQuestion = false
+                  if (awaitingQuestion) { awaitingQuestion = false; answer(text); return }
+
+                  val lower = text.lowercase(Locale.getDefault())
+                  val hit = WAKE.firstOrNull { lower.contains(it) }
+                  if (hit == null) { listen(); return }
+                  val rest = text.substring(lower.indexOf(hit) + hit.length).trim(' ', ',', '.', '!', '?')
+                  if (rest.isEmpty()) {
+                      awaitingQuestion = true
+                      awaitUntil = SystemClock.elapsedRealtime() + 12000
+                      say("Yes?")
+                  } else {
+                      answer(rest)
+                  }
+              }
+
+              private fun answer(q: String) {
+                  val l = q.lowercase(Locale.getDefault())
+                  // Instant local answers, no model call.
+                  if (l.contains("what time")) {
+                      say("It is " + DateFormat.getTimeInstance(DateFormat.SHORT).format(Date())); return
+                  }
+                  if (l.contains("what day") || l.contains("today's date")) {
+                      say("It is " + DateFormat.getDateInstance(DateFormat.FULL).format(Date())); return
+                  }
+                  busy = true
+                  recognizer?.destroy(); recognizer = null
+                  update("thinking", q)
+                  Thread {
+                      val reply = try {
+                          askModel(q)
+                      } catch (e: Exception) {
+                          "I could not reach the model. Check your internet connection."
+                      }
+                      main.post { say(reply) }
+                  }.start()
+              }
+
+              private fun say(t: String) {
+                  busy = true
+                  recognizer?.destroy(); recognizer = null // so it does not hear its own voice
+                  update("speaking", t)
+                  if (!ttsReady) { busy = false; listen(); return }
+                  tts?.speak(t, TextToSpeech.QUEUE_FLUSH, null, "u")
+              }
+
+              private fun askModel(q: String): String {
+                  val p = getSharedPreferences("ultron", MODE_PRIVATE)
+                  val base = (p.getString("base", "") ?: "").trim().trimEnd('/')
+                  val key = (p.getString("key", "") ?: "").trim()
+                  val model = (p.getString("model", "") ?: "").trim()
+                  if (base.isEmpty() || key.isEmpty() || model.isEmpty()) {
+                      return "Open the app and add your API address, key and model first."
+                  }
+
+                  val msgs = JSONArray().put(
+                      JSONObject().put("role", "system").put(
+                          "content",
+                          "You are Ultron, a voice assistant on the user's Android phone. Answer in one to three short " +
+                              "spoken sentences. No markdown, no lists, no emoji. Be direct and a little dry. " +
+                              "You cannot control the phone or open apps."
+                      )
+                  )
+                  history.takeLast(8).forEach { msgs.put(JSONObject().put("role", it.first).put("content", it.second)) }
+                  msgs.put(JSONObject().put("role", "user").put("content", q))
+                  val body = JSONObject().put("model", model).put("messages", msgs).put("max_tokens", 300).toString()
+
+                  val c = URL("$base/chat/completions").openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"
+                  c.connectTimeout = 10000
+                  c.readTimeout = 30000
+                  c.doOutput = true
+                  c.setRequestProperty("Content-Type", "application/json")
+                  c.setRequestProperty("Authorization", "Bearer $key")
+                  c.outputStream.use { it.write(body.toByteArray()) }
+
+                  val code = c.responseCode
+                  if (code !in 200..299) return "The model returned error $code. Check your key and model name."
+                  val txt = c.inputStream.bufferedReader().use { it.readText() }
+                  val reply = JSONObject(txt).getJSONArray("choices").getJSONObject(0)
+                      .getJSONObject("message").optString("content", "").replace("*", "").trim()
+                  if (reply.isEmpty() || reply == "null") return "The model sent an empty reply. Try a different model."
+                  history.add("user" to q)
+                  history.add("assistant" to reply)
+                  return reply
+              }
+          }
+          ULTRON_EOF
+          cat > app/src/main/java/com/example/ultron/MainActivity.kt <<'ULTRON_EOF'
+          package com.example.ultron
+
+          import android.Manifest
+          import android.animation.ValueAnimator
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.RadialGradient
+          import android.graphics.Shader
+          import android.os.Build
+          import android.os.Bundle
+          import android.speech.SpeechRecognizer
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+
+          /** The glowing red orb. It pulses harder the more active Ultron is. */
+          class Orb(c: Context) : View(c) {
+              var state = "off"
+                  set(v) { field = v; invalidate() }
+              private var pulse = 0f
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+              init {
+                  ValueAnimator.ofFloat(0f, 1f).apply {
+                      setDuration(900L)
+                      repeatMode = ValueAnimator.REVERSE
+                      repeatCount = ValueAnimator.INFINITE
+                      addUpdateListener { pulse = it.animatedValue as Float; invalidate() }
+                      start()
+                  }
+              }
+
+              override fun onDraw(c: Canvas) {
+                  val amp = when (state) {
+                      "off" -> 0f
+                      "idle" -> 0.03f
+                      "thinking" -> 0.08f
+                      "listening" -> 0.12f
+                      else -> 0.18f
+                  }
+                  val r = minOf(width, height) / 2f * 0.55f * (1f + amp * pulse)
+                  val cx = width / 2f
+                  val cy = height / 2f
+                  val col = if (state == "off") 0xFF555566.toInt() else 0xFFE0153F.toInt()
+
+                  paint.shader = null
+                  paint.color = col
+                  paint.alpha = if (state == "off") 0 else 60
+                  c.drawCircle(cx, cy, r * 1.3f, paint) // soft halo
+
+                  paint.alpha = 255
+                  paint.shader = RadialGradient(
+                      cx - r * .3f, cy - r * .3f, r * 1.4f,
+                      intArrayOf(0xFFFFFFFF.toInt(), col, 0xFF2A0612.toInt()),
+                      floatArrayOf(0f, .35f, 1f), Shader.TileMode.CLAMP
+                  )
+                  c.drawCircle(cx, cy, r, paint)
+              }
+          }
+
+          class MainActivity : Activity() {
+              private lateinit var orb: Orb
+              private lateinit var status: TextView
+              private lateinit var said: TextView
+              private lateinit var btn: Button
+              private lateinit var base: EditText
+              private lateinit var key: EditText
+              private lateinit var model: EditText
+
+              private fun field(hint: String, pref: String, def: String, secret: Boolean = false): EditText {
+                  val p = getSharedPreferences("ultron", MODE_PRIVATE)
+                  return EditText(this).apply {
+                      this.hint = hint
+                      setText(p.getString(pref, def))
+                      setTextColor(Color.WHITE)
+                      setHintTextColor(Color.GRAY)
+                      if (secret) inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                      else setSingleLine(true)
+                  }
+              }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val dp = resources.displayMetrics.density
+
+                  base = field("API address", "base", "https://openrouter.ai/api/v1")
+                  key = field("API key", "key", "", secret = true)
+                  model = field("Model name", "model", "")
+                  orb = Orb(this)
+                  status = TextView(this).apply {
+                      setTextColor(Color.WHITE); textSize = 18f; gravity = Gravity.CENTER; text = "Off"
+                  }
+                  said = TextView(this).apply {
+                      setTextColor(0xFFAAAAAA.toInt()); textSize = 14f; gravity = Gravity.CENTER
+                      setPadding(0, (8 * dp).toInt(), 0, (24 * dp).toInt())
+                  }
+                  btn = Button(this).apply { setOnClickListener { toggle() } }
+
+                  val column = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding((20 * dp).toInt(), (48 * dp).toInt(), (20 * dp).toInt(), (24 * dp).toInt())
+                      ad
